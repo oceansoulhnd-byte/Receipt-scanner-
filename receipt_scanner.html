@@ -2,6 +2,24 @@
   Receipt Scanner — Ocean Soul A11S
   ============================================================
   CHANGELOG
+  v3.8  2026-12-28  Amount check + upright photos
+    Why: a check of the 22 April receipts against their photos found 9 wrong
+    amounts (subtotal or change read as the total), 7 of them from sideways
+    or upside-down photos. 8 were also in the ledger from the bank import.
+    - Photos are turned upright before the final read (up to 3 reads).
+      The original photo is still what gets saved to OneDrive.
+    - Subtotal, discount, tax and the amount in words are read too, and must
+      agree with the total. If not, or if there is nothing to check against,
+      a CHECK AMOUNT tag appears. Tap it to see why and clear it; editing the
+      amount also clears it. Writing with unchecked amounts asks first.
+    - Duplicate check also catches bank rows that differ slightly: within
+      3 days and 1.2% (8% ISV card refund), or a USD receipt vs a HNL bank row.
+    - Honduran dates are read day-first. On card slips the vendor is the
+      business, not the bank.
+    - An expired Microsoft sign-in is caught when the page opens, not after
+      scanning, and no longer reloads the page mid-write. Leaving the page
+      with receipts in the batch asks first.
+
   v3.7  2026-12-28  Proof File, ledger duplicate check, no photo overwrites
     - New "Proof File" ledger column: each row records the filename of its
       receipt photo. If tblLedger has no such column, asks before writing.
@@ -328,6 +346,8 @@
   .del-btn:hover { background: var(--danger-bg); border-color: #fecaca; }
   .dup-tag { display: inline-block; font-size: 10px; padding: 1px 6px; background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; border-radius: 99px; margin-left: 4px; font-family: var(--mono); }
 
+  button.dup-tag { height: 20px; line-height: 1; white-space: nowrap; cursor: pointer; }
+
   .dup-panel { background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; font-size: 13px; }
   .dup-panel ul { margin: 6px 0 10px 18px; }
   .dup-panel li { margin-bottom: 4px; overflow-wrap: anywhere; }
@@ -360,7 +380,7 @@
 <div class="header">
   <h1>receipt_scanner</h1>
   <span>Ocean Soul Expenses</span>
-  <span class="version">v3.7</span>
+  <span class="version">v3.8</span>
 </div>
 
 <div id="statusBanner"></div>
@@ -613,7 +633,7 @@ function initMsal(clientId) {
         updateMsBar(true);
       } else {
         const accounts = msalInstance.getAllAccounts();
-        if(accounts.length > 0) { msAccount = accounts[0]; updateMsBar(true); }
+        if(accounts.length > 0) { msAccount = accounts[0]; updateMsBar(true); checkSignIn(); }
         else { updateMsBar(false); }
       }
     }).catch(e => {
@@ -672,15 +692,29 @@ async function msLogout() {
   updateMsBar(false);
 }
 
+// Finds an expired sign-in when the page opens, before anything is scanned
+async function checkSignIn() {
+  try {
+    await msalInstance.acquireTokenSilent({ scopes: ["Files.ReadWrite"], account: msAccount });
+  } catch(e) {
+    if(!navigator.onLine) return;
+    msAccount = null;
+    updateMsBar(false);
+    showStatus("Your Microsoft sign-in has expired. Tap Sign in before you scan.", "warn");
+  }
+}
+
+// Leaving or reloading the page loses the batch, so ask first
+window.addEventListener("beforeunload", e => { if(batch.length) { e.preventDefault(); e.returnValue = ""; } });
+
 async function getGraphToken() {
   if(!msalInstance || !msAccount) throw new Error("Not signed in to Microsoft.");
   try {
     const r = await msalInstance.acquireTokenSilent({ scopes: ["Files.ReadWrite"], account: msAccount });
     return r.accessToken;
   } catch(e) {
-    // Silent failed — use redirect (works with Brave)
-    await msalInstance.acquireTokenRedirect({ scopes: ["Files.ReadWrite"], account: msAccount });
-    throw new Error("Redirecting to Microsoft for token refresh…");
+    // Don't redirect here: it reloads the page and loses the batch
+    throw new Error("Your Microsoft sign-in has expired or can't be reached. Nothing was written and your batch is still here. Tap Write to OneDrive to try once more. If it fails again, tap Copy for Excel to keep a copy, then sign out and back in (this clears the batch).");
   }
 }
 
@@ -732,6 +766,43 @@ function showStatus(msg, type) {
 
 // ── Receipt Extraction ────────────────────────────────────────────────────────
 
+// Draws the photo turned clockwise by deg (0/90/180/270) and returns JPEG base64.
+// The browser applies the phone's own rotation tag first, so 0 = as seen on the phone.
+async function turnedPhoto(dataUrl, deg) {
+  const img = new Image();
+  img.src = dataUrl;
+  await img.decode();
+  const scale = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
+  const c = document.createElement("canvas");
+  c.width  = deg % 180 ? h : w;
+  c.height = deg % 180 ? w : h;
+  const ctx = c.getContext("2d");
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate(deg * Math.PI / 180);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  return c.toDataURL("image/jpeg", 0.9).split(",")[1];
+}
+
+// Clockwise turn needed to bring the text upright, from where its top edge points
+const TURN_TO_UPRIGHT = { up: 0, left: 90, down: 180, right: 270 };
+
+// Returns "" if the total agrees with the rest of the receipt, else the reason it doesn't
+function amountProblem(p) {
+  const num   = v => (v === null || v === undefined || v === "" || isNaN(Number(v))) ? null : Number(v);
+  const total = num(p.amount), sub = num(p.subtotal), tax = num(p.tax), words = num(p.words_amount);
+  const disc  = Math.abs(num(p.discount) || 0);
+  if(!total) return "No total could be read.";
+  if(words !== null && Math.abs(words - total) > 0.01) return `The amount written in words is ${words.toFixed(2)}, but the total was read as ${total.toFixed(2)}.`;
+  if(sub !== null && tax !== null) {
+    const sum = sub - disc + tax;
+    if(Math.abs(sum - total) > 0.05) return `Subtotal ${sub.toFixed(2)} - discount ${disc.toFixed(2)} + tax ${tax.toFixed(2)} = ${sum.toFixed(2)}, but the total was read as ${total.toFixed(2)}.`;
+    if(tax === 0 && words === null && p.currency !== "USD") return "No tax (ISV) was found, so this may be the subtotal.";
+    return "";
+  }
+  return words !== null ? "" : "There was no subtotal and tax, or amount in words, to check the total against.";
+}
+
 async function extractReceipt(item) {
   if(!getKey()) { showStatus("Enter your Anthropic API key first.", "error"); return; }
   const statusEl = document.getElementById("extractStatus");
@@ -744,47 +815,67 @@ VENDOR NAME — critical rules:
 - Use ONLY the business name from the header or letterhead at the very TOP of the receipt.
 - NEVER use "CONSUMIDOR FINAL", "CONSUMIDOR", or any customer/buyer field as the vendor name.
 - NEVER use RECO, "Registro Electronico", factura numbers, or tax registration codes as the vendor name. RECO is Honduras's electronic invoice registry and appears on all Honduran facturas — it is NOT a business.
+- On a card payment slip headed by a bank or card processor (BAC, Credomatic, Banpaís, Ficohsa), use the business name printed below it, not the bank.
 - If the top of the receipt says "Ferretería y Maderera Serrano" or similar, that is the vendor.
 
 AMOUNT — use the FINAL grand total only. Priority order (case-insensitive):
+0. The total INCLUDES tax. If there is an ISV line above zero, the total is larger than the subtotal.
 1. "TOTAL ==>" (Honduran factura)
 2. "IMPORTE TOTAL"
 3. "Total with Applicable TFC" (airline)
 4. "Total a Pagar" / "TOTAL A PAGAR"
 5. "TOTAL"
 NEVER use: SUBTOTAL, IMPORTE GRAVADO, ISV, IMPORTE EXONERADO, IMPORTE EXENTO, FARE, TFC, Sub-Total, Descuentos, Exonerado, Exento, "Valor Devuelto", "EFECTIVO", or any cash-tendered/change line. "Valor Devuelto" means change given back to the customer — it is NEVER the total. If multiple TOTAL lines exist use the bottom-most one before EFECTIVO or Valor Devuelto.
+Some receipts print a decimal comma: "1.599,98" means 1599.98.
 
-DATE — today is ${today}. Use the year printed on the receipt. If no year is printed or it is unreadable, use the most recent year that does not put the date after today. Except for airline flight dates, a receipt is never dated after today. Look for "Fecha" or "FECHA" (any case, with or without colon) as the transaction date label — the date immediately follows this word. IGNORE "FECHA L. EMISION", "FECHA LIMITE", "Fecha límite", or any future-dated line. On airline receipts use the FLIGHT DATE. Dates appear as dd/mm/yyyy or mm/dd/yyyy — if the first number is greater than 12 it must be the day; use that to resolve ambiguity. Example: "20/2/2026" → day=20, month=2 → 2026-02-20.
+CHECK FIGURES — copy these exactly as printed; do not calculate them or adjust them to fit the total. Use null if not printed:
+- subtotal: before tax ("SubTotal", "VENTA", "Importe Gravado")
+- discount: "Descuentos y rebajas" or "Devol. ISV", as a positive number
+- tax: all ISV or tax lines and fees added together
+- words_amount: the amount written out in words, as a number. "UN MIL CIENTO CINCUENTA Y NUEVE LPS. 51/100" → 1159.51
+
+ORIENTATION — text_top: which edge of the image the tops of the letters point toward: "up" (normal, readable), "down" (upside-down), "left" or "right" (sideways).
+
+DATE — today is ${today}. Use the year printed on the receipt. If no year is printed or it is unreadable, use the most recent year that does not put the date after today. Except for airline flight dates, a receipt is never dated after today. Look for "Fecha" or "FECHA" (any case, with or without colon) as the transaction date label — the date immediately follows this word. IGNORE "FECHA L. EMISION", "FECHA LIMITE", "Fecha límite", or any future-dated line. On airline receipts use the FLIGHT DATE. Honduran receipts put the DAY first: "05/02/2026" → 2026-02-05, "12-03-2026" → 2026-03-12. Some print yyyy-mm-dd. US receipts put the month first.
 
 CURRENCY — L or HNL = Honduran Lempira. $ or USD = US Dollar.
 
 CATEGORY — best match from list. Ferretería/Maderera/Serrano/ACE/Madeyso/Puerto Cortes → "Repairs other". American Airlines/American → "Baggage fees".
 
 Respond ONLY with valid JSON, no markdown:
-{"name":"business name from receipt header (max 40 chars)","category":"from list: ${CATEGORIES.join(", ")}","date":"YYYY-MM-DD","amount":number,"currency":"HNL or USD"}`;
+{"name":"business name from receipt header (max 40 chars)","category":"from list: ${CATEGORIES.join(", ")}","date":"YYYY-MM-DD","amount":number,"currency":"HNL or USD","subtotal":number or null,"discount":number or null,"tax":number or null,"words_amount":number or null,"text_top":"up, down, left or right"}`;
 
   try {
-    const resp = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-api-key": getKey(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
-      body: JSON.stringify({
-        model: getModel(), max_tokens: 300,
-        system: "You are a receipt data extractor. Always respond with valid JSON only. Never write explanatory text, preambles, or conversational responses under any circumstances — even if the image is unclear.",
-        messages: [{ role: "user", content: [
-          { type: "image", source: { type: "base64", media_type: item.mime, data: item.b64 }},
-          { type: "text", text: prompt }
-        ]}]
-      })
-    });
-    const data = await resp.json();
-    if(data.error) {
-      const friendly = friendlyModelError(data.error);
-      throw new Error(friendly || (data.error.type + ": " + data.error.message));
+    let parsed, deg = 0;
+    for(let pass = 1; pass <= 3; pass++) {
+      const photo = await turnedPhoto(item.dataUrl, deg);
+      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-api-key": getKey(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+        body: JSON.stringify({
+          model: getModel(), max_tokens: 500,
+          system: "You are a receipt data extractor. Always respond with valid JSON only. Never write explanatory text, preambles, or conversational responses under any circumstances — even if the image is unclear.",
+          messages: [{ role: "user", content: [
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: photo }},
+            { type: "text", text: prompt }
+          ]}]
+        })
+      });
+      const data = await resp.json();
+      if(data.error) {
+        const friendly = friendlyModelError(data.error);
+        throw new Error(friendly || (data.error.type + ": " + data.error.message));
+      }
+      const raw = data.content.map(b => b.text||"").join("").trim();
+      const jsonStr = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
+      if(!jsonStr) throw new Error("No JSON in API response. Raw: " + raw.slice(0, 80));
+      parsed = JSON.parse(jsonStr);
+
+      const turn = TURN_TO_UPRIGHT[parsed.text_top] || 0;
+      if(!turn) break;
+      deg = (deg + turn) % 360;
+      if(pass < 3) statusEl.innerHTML = `<div class="status-msg loading"><div class="spinner"></div><span>Photo isn't upright. Turning it and reading again…</span></div>`;
     }
-    const raw = data.content.map(b => b.text||"").join("").trim();
-    const jsonStr = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
-    if(!jsonStr) throw new Error("No JSON in API response. Raw: " + raw.slice(0, 80));
-    const parsed = JSON.parse(jsonStr);
 
     const name = parsed.name || "Unknown";
     const date = parsed.date || todayISO();
@@ -793,10 +884,10 @@ Respond ONLY with valid JSON, no markdown:
     const cat  = vendorCategoryHint(parsed.name) || parsed.category || "";
     const dup  = batch.find(r => r.date === date && Math.abs(r.cost - cost) < 0.02);
 
-    batch.push({ name, cat, date, cost, cur, isDup: !!dup, b64: item.b64, mime: item.mime });
+    batch.push({ name, cat, date, cost, cur, isDup: !!dup, amtIssue: amountProblem(parsed), b64: item.b64, mime: item.mime });
     renderBatch();
 
-    statusEl.innerHTML = `<div class="status-msg success">✓ Added: ${name} — ${cur === "USD" ? "$" : "L"} ${cost.toFixed(2)}</div>`;
+    statusEl.innerHTML = `<div class="status-msg success">✓ Added: ${escHtml(name)} — ${cur === "USD" ? "$" : "L"} ${cost.toFixed(2)}</div>`;
     setTimeout(() => { qIdx++; processNext(); }, 600);
 
   } catch(e) {
@@ -851,8 +942,15 @@ function renderBatch() {
     // Amount
     const tdA = document.createElement("td"); tdA.className = "col-amt"; tdA.setAttribute("data-label", "Amount");
     const iA = document.createElement("input"); iA.type = "number"; iA.step = "0.01"; iA.value = r.cost.toFixed(2); iA.style.textAlign = "right";
-    iA.addEventListener("change", e => { const v = parseFloat(e.target.value); if(!isNaN(v)) batch[i].cost = v; });
     tdA.appendChild(iA);
+    const aT = document.createElement("button"); aT.className = "dup-tag"; aT.textContent = "CHECK AMOUNT";
+    const showTag = () => { aT.style.display = batch[i].amtIssue ? "" : "none"; };
+    showTag();
+    iA.addEventListener("change", e => { const v = parseFloat(e.target.value); if(!isNaN(v)) { batch[i].cost = v; batch[i].amtIssue = ""; showTag(); } });
+    aT.addEventListener("click", () => {
+      if(confirm(`${batch[i].amtIssue}\n\nDoes the paper receipt show a total of ${batch[i].cost.toFixed(2)}?\nOK = yes, mark as checked. Cancel = leave the tag.`)) { batch[i].amtIssue = ""; showTag(); }
+    });
+    tdA.appendChild(aT);
 
     // Date
     const tdD = document.createElement("td"); tdD.className = "col-date"; tdD.setAttribute("data-label", "Date");
@@ -1042,23 +1140,31 @@ function normCurrency(c) {
 }
 
 // Finds receipts that match a ledger row, or an earlier receipt in this batch,
-// on Date + Amount + Currency. Vendor is only shown, since it can be read differently.
+// on Date + Amount + Currency, or nearly so. Vendor is only shown, since it can be read differently.
 function findDuplicates(items, ledger) {
   const col = h => ledger.headers.map(normHeader).indexOf(normHeader(h));
-  const cN = col("Name"), cD = col("Date"), cA = col("Cost"), cC = col("USD/HNL"), cS = col("Source"), cP = col(PROOF_HEADER);
+  const cN = col("Name"), cD = col("Date"), cA = col("Cost"), cC = col("USD/HNL"), cS = col("Source"), cP = col(PROOF_HEADER), cU = col("USD");
   const existing = ledger.rows
     .filter(x => x[cA] !== "" && x[cA] !== null)
-    .map(x => ({ date: ledgerDateToISO(x[cD]), cost: Number(x[cA]), cur: normCurrency(x[cC]),
+    .map(x => ({ date: ledgerDateToISO(x[cD]), cost: Number(x[cA]), usd: cU >= 0 ? Number(x[cU]) : NaN, cur: normCurrency(x[cC]),
                  name: x[cN], source: x[cS], hasProof: cP >= 0 && String(x[cP]).trim() !== "" }));
   const same = (a, b) => a.date === b.date && Math.abs(Math.abs(a.cost) - Math.abs(b.cost)) < 0.01 && normCurrency(a.cur) === normCurrency(b.cur);
 
+  // Bank rows: a few days apart, up to 1.2% less (8% ISV card refund), or in the other currency
+  const days  = (a, b) => Math.abs(new Date(a) - new Date(b)) / 86400000;
+  const close = (a, b) => Math.abs(Math.abs(a) - Math.abs(b)) <= 0.012 * Math.abs(b);
+  const near  = (x, r) => days(x.date, r.date) <= 3 &&
+    (x.cur === normCurrency(r.cur) ? close(x.cost, r.cost) : normCurrency(r.cur) === "USD" && close(x.usd, r.cost));
+
   const found = [];
   items.forEach((r, i) => {
-    const matches = existing.filter(x => same(x, r));
+    const exact   = existing.filter(x => same(x, r));
+    const matches = exact.length ? exact : existing.filter(x => near(x, r));
     if(matches.length) {
       // Prefer a matching row that still needs proof
       const m = matches.find(x => !x.hasProof) || matches[0];
-      found.push({ item: r, where: `ledger: ${m.name} (${m.source || "no source"})`, ledgerName: m.name, needsProof: !m.hasProof });
+      const diff = exact.length ? "" : `, similar: ${m.date}, ${m.cur} ${Math.abs(m.cost).toFixed(2)}`;
+      found.push({ item: r, where: `ledger: ${m.name} (${m.source || "no source"}${diff})`, ledgerName: m.name, needsProof: !m.hasProof });
     } else if(items.slice(0, i).some(x => same(x, r))) {
       found.push({ item: r, where: "another receipt in this batch", needsProof: false });
     }
@@ -1071,7 +1177,7 @@ function askAboutDuplicates(dups) {
   return new Promise(resolve => {
     const box = document.getElementById("writeStatus");
     box.innerHTML = `<div class="dup-panel">
-      <strong>${dups.length} possible duplicate${dups.length > 1 ? "s" : ""}</strong> (same date, amount and currency). Nothing has been written yet.
+      <strong>${dups.length} possible duplicate${dups.length > 1 ? "s" : ""}</strong> (same or nearly the same date and amount). Nothing has been written yet.
       <ul>${dups.map(d => `<li>${escHtml(d.item.name)}, ${escHtml(d.item.date)}, ${normCurrency(d.item.cur)} ${d.item.cost.toFixed(2)}<br>matches ${escHtml(d.where)}</li>`).join("")}</ul>
       <div class="dup-actions">
         <button data-choice="skip" class="btn-primary">Skip duplicates</button>
@@ -1126,6 +1232,9 @@ function buildLedgerRows(headers, items, importDate) {
 async function writeToOneDrive() {
   if(!batch.length) return;
   if(!msAccount) { showStatus("Sign in to Microsoft first.", "warn"); return; }
+
+  const unchecked = batch.filter(r => r.amtIssue);
+  if(unchecked.length && !confirm(`${unchecked.length} amount${unchecked.length > 1 ? "s" : ""} still marked CHECK AMOUNT:\n${unchecked.map(r => `- ${r.name}: ${r.cost.toFixed(2)}`).join("\n")}\n\nWrite anyway?`)) return;
 
   lockBatch(true);
   showWriteStatus("loading", "Reading the ledger…");
