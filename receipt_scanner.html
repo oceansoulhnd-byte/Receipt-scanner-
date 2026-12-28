@@ -2,6 +2,36 @@
   Receipt Scanner — Ocean Soul A11S
   ============================================================
   CHANGELOG
+  v3.7  2026-12-28  Proof File, ledger duplicate check, no photo overwrites
+    - New "Proof File" ledger column: each row records the filename of its
+      receipt photo. If tblLedger has no such column, asks before writing.
+    - Order changed: photos upload FIRST, then the ledger rows are written, so
+      Proof File only ever names a photo that was saved. If a photo fails,
+      nothing is written; a retry does not upload the same photo twice.
+    - Photos never overwrite each other. Name is now
+      YYYY-MM-DD_Vendor_Amount.jpg, with _2, _3... added if already taken.
+      (Before: YYYY-MM-DD_Vendor_processed.jpg, silently replaced.)
+    - Ledger duplicate check restored (listed in v2.9 but missing from later
+      code). Matches Date + Amount + Currency, not vendor. Offers
+      Skip duplicates / Write anyway / Cancel. A skipped receipt's photo is
+      still saved when the matching ledger row has no Proof File.
+    - Receipt year: no longer forced to the current year. Uses the printed
+      year, otherwise the most recent date that is not in the future.
+      A YEAR? tag shows when the year differs from the workbook's filename.
+
+  v3.6  2026-12-27  Ledger column matching + clearer errors
+    - Write now reads tblLedger's header row first and fills columns BY NAME.
+      Extra columns (e.g. "Dup Status", added by Audit Duplicates in
+      Module 3 v2.4.1) are sent as null = left blank. Fixes "The number of
+      rows or columns in the input array doesn't match...".
+    - Stops before writing, and names the column, if a required one is missing.
+    - "The resource could not be found" now says whether the workbook or the
+      tblLedger table is missing, and shows the path that was tried.
+    - Write status/errors moved ABOVE the batch items and scrolled into view.
+    - Phone layout: amount, date and currency fields now use the full width.
+    - Default filename updated to 2026_OC_Expenses_V1.3.xlsm (saved
+      Settings on each phone still take priority).
+
   v3.5  2026-07-11  Model robustness
     - MODEL constant moved to shared os-config.js (getModel()) so both
       mobile tools share one source of truth instead of two hardcoded copies.
@@ -243,6 +273,13 @@
       gap: 8px;
     }
 
+    /* Undo the desktop column widths, which squeezed the fields on phones */
+    .batch-table td.col-vendor, .batch-table td.col-amt, .batch-table td.col-date,
+    .batch-table td.col-cat, .batch-table td.col-cur {
+      width: auto; min-width: 0; max-width: none;
+    }
+    .batch-table td.col-vendor { padding-right: 36px; }  /* clear the delete button */
+
     .batch-table td::before {
       content: attr(data-label);
       font-size: 10px;
@@ -291,6 +328,11 @@
   .del-btn:hover { background: var(--danger-bg); border-color: #fecaca; }
   .dup-tag { display: inline-block; font-size: 10px; padding: 1px 6px; background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; border-radius: 99px; margin-left: 4px; font-family: var(--mono); }
 
+  .dup-panel { background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; font-size: 13px; }
+  .dup-panel ul { margin: 6px 0 10px 18px; }
+  .dup-panel li { margin-bottom: 4px; overflow-wrap: anywhere; }
+  .dup-panel .dup-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
   .settings-panel { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 12px; }
   .settings-panel summary { font-size: 12px; color: var(--text-muted); cursor: pointer; font-weight: 500; user-select: none; }
   .settings-body { margin-top: 12px; }
@@ -309,7 +351,8 @@
 
   .copy-confirm { font-size: 11px; color: var(--success); text-align: right; margin-top: 6px; font-family: var(--mono); }
   #apiStatus, #odStatus, #modelStatus, #checkModelStatus { font-size: 11px; margin-top: 6px; }
-  #writeStatus { margin-top: 10px; }
+  #writeStatus { scroll-margin-top: 12px; }
+  #writeStatus .status-msg span { min-width: 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -317,7 +360,7 @@
 <div class="header">
   <h1>receipt_scanner</h1>
   <span>Ocean Soul Expenses</span>
-  <span class="version">v3.5</span>
+  <span class="version">v3.7</span>
 </div>
 
 <div id="statusBanner"></div>
@@ -362,7 +405,7 @@
       </div>
       <div class="field-group">
         <label class="lbl">Filename</label>
-        <input type="text" id="odFile" value="2026_Ocean Soul Expenses_v8.xlsx">
+        <input type="text" id="odFile" value="2026_OC_Expenses_V1.3.xlsm">
       </div>
     </div>
     <div class="field-group">
@@ -414,9 +457,9 @@
       <button id="clearBtn" onclick="clearBatch()"     style="display:none;font-size:12px;color:var(--danger);">Clear all</button>
     </div>
   </div>
-  <div id="batchArea"><div class="empty-state">No receipts added yet</div></div>
   <div id="writeStatus"></div>
   <div id="copyConfirm" class="copy-confirm" style="display:none;">✓ Copied — paste into Name column, first empty row</div>
+  <div id="batchArea"><div class="empty-state">No receipts added yet</div></div>
 </div>
 
 <script>
@@ -434,6 +477,7 @@ const VENDOR_HINTS = [
 ];
 
 const GRAPH_BASE   = "https://graph.microsoft.com/v1.0";
+const PROOF_HEADER = "Proof File";  // must match the tblLedger column heading
 const REDIRECT_URI = window.location.href.split("?")[0].split("#")[0];
 // MODEL now lives in os-config.js (getModel() / DEFAULT_MODEL) — shared with Invoice Check,
 // overridable per-phone via the "Claude Model" Settings field, no redeploy needed.
@@ -461,7 +505,7 @@ function vendorCategoryHint(name) {
 function getKey()      { return localStorage.getItem("os_api_key")      || ""; }
 function getClientId() { return localStorage.getItem("os_od_client_id") || ""; }
 function getOdFolder() { return localStorage.getItem("os_od_folder")    || "Documents/Orchid Villa/2026 expenses"; }
-function getOdFile()        { return localStorage.getItem("os_od_file")           || "2026_Ocean Soul Expenses_v8.xlsx"; }
+function getOdFile()        { return localStorage.getItem("os_od_file")           || "2026_OC_Expenses_V1.3.xlsm"; }
 function getReceiptFolder() { return localStorage.getItem("os_receipt_folder")    || "Documents/Orchid Villa/2026 expenses/Receipts"; }
 
 // ── Startup ───────────────────────────────────────────────────────────────────
@@ -693,7 +737,7 @@ async function extractReceipt(item) {
   const statusEl = document.getElementById("extractStatus");
   statusEl.innerHTML = `<div class="status-msg loading"><div class="spinner"></div><span>Analyzing receipt ${qIdx+1} of ${queue.length}…</span></div>`;
 
-  const yr = new Date().getFullYear();
+  const today = todayISO();
   const prompt = `You are extracting data from a receipt photo for an expense ledger. This may be a POS receipt, Honduran factura, airline receipt, or handwritten receipt.
 
 VENDOR NAME — critical rules:
@@ -710,7 +754,7 @@ AMOUNT — use the FINAL grand total only. Priority order (case-insensitive):
 5. "TOTAL"
 NEVER use: SUBTOTAL, IMPORTE GRAVADO, ISV, IMPORTE EXONERADO, IMPORTE EXENTO, FARE, TFC, Sub-Total, Descuentos, Exonerado, Exento, "Valor Devuelto", "EFECTIVO", or any cash-tendered/change line. "Valor Devuelto" means change given back to the customer — it is NEVER the total. If multiple TOTAL lines exist use the bottom-most one before EFECTIVO or Valor Devuelto.
 
-DATE — year is always ${yr}. Look for "Fecha" or "FECHA" (any case, with or without colon) as the transaction date label — the date immediately follows this word. IGNORE "FECHA L. EMISION", "FECHA LIMITE", "Fecha límite", or any future-dated line. On airline receipts use the FLIGHT DATE. Dates appear as dd/mm/yyyy or mm/dd/yyyy — if the first number is greater than 12 it must be the day; use that to resolve ambiguity. Example: "20/2/2026" → day=20, month=2 → 2026-02-20.
+DATE — today is ${today}. Use the year printed on the receipt. If no year is printed or it is unreadable, use the most recent year that does not put the date after today. Except for airline flight dates, a receipt is never dated after today. Look for "Fecha" or "FECHA" (any case, with or without colon) as the transaction date label — the date immediately follows this word. IGNORE "FECHA L. EMISION", "FECHA LIMITE", "Fecha límite", or any future-dated line. On airline receipts use the FLIGHT DATE. Dates appear as dd/mm/yyyy or mm/dd/yyyy — if the first number is greater than 12 it must be the day; use that to resolve ambiguity. Example: "20/2/2026" → day=20, month=2 → 2026-02-20.
 
 CURRENCY — L or HNL = Honduran Lempira. $ or USD = US Dollar.
 
@@ -813,8 +857,14 @@ function renderBatch() {
     // Date
     const tdD = document.createElement("td"); tdD.className = "col-date"; tdD.setAttribute("data-label", "Date");
     const iD = document.createElement("input"); iD.type = "date"; iD.value = r.date;
-    iD.addEventListener("change", e => { batch[i].date = e.target.value; });
-    tdD.appendChild(iD);
+    const yT = document.createElement("span"); yT.className = "dup-tag"; yT.textContent = "YEAR?";
+    yT.title = "Year differs from the workbook's year";
+    yT.style.display = yearMismatch(r.date) ? "" : "none";
+    iD.addEventListener("change", e => {
+      batch[i].date = e.target.value;
+      yT.style.display = yearMismatch(e.target.value) ? "" : "none";
+    });
+    tdD.append(iD, yT);
 
     // Category
     const tdC = document.createElement("td"); tdC.className = "col-cat"; tdC.setAttribute("data-label", "Category");
@@ -838,6 +888,14 @@ function renderBatch() {
   });
 
   table.appendChild(tbody); area.innerHTML = ""; area.appendChild(table);
+}
+
+// "2026_OC_Expenses_V1.3.xlsm" -> "2026"; "" if the filename has no leading year
+function workbookYear() { return (getOdFile().match(/^(20\d\d)/) || ["", ""])[1]; }
+
+function yearMismatch(date) {
+  const wy = workbookYear();
+  return !!wy && String(date || "").slice(0, 4) !== wy;
 }
 
 function deleteBatch(i) { batch.splice(i,1); renderBatch(); }
@@ -869,6 +927,7 @@ function copyForExcel() {
 
 function sanitizeVendorName(name) {
   return (name || "unknown")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")  // Ferretería -> Ferreteria
     .replace(/[^a-zA-Z0-9 ]/g, "")
     .trim()
     .replace(/\s+/g, "_")
@@ -882,24 +941,37 @@ function mimeToExt(mime) {
   return "jpg";
 }
 
-async function uploadReceiptPhotos(token, writtenBatch) {
-  const folder  = getReceiptFolder();
-  const results = { ok: 0, fail: 0, errors: [] };
+// Returns a filename not yet used in the folder: name.jpg, name_2.jpg, name_3.jpg...
+async function freeFilename(token, folder, base, ext) {
+  for(let n = 1; n <= 50; n++) {
+    const filename = n === 1 ? `${base}.${ext}` : `${base}_${n}.${ext}`;
+    const r = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodePath(folder)}/${encodeURIComponent(filename)}`, {
+      headers: { "Authorization": `Bearer ${token}` }
+    });
+    if(r.status === 404) return filename;
+    if(!r.ok) throw new Error(`could not check the photo folder (HTTP ${r.status})`);
+  }
+  throw new Error(`too many photos named ${base}`);
+}
 
-  for(const r of writtenBatch) {
-    if(!r.b64) continue;
-    const vendor   = sanitizeVendorName(r.name);
-    const ext      = mimeToExt(r.mime || "image/jpeg");
-    const filename = `${r.date}_${vendor}_processed.${ext}`;
-    const url      = `${GRAPH_BASE}/me/drive/root:/${folder}/${filename}:/content`;
+// Uploads each photo and stores its saved filename in r.proof.
+// Items that already have r.proof (saved on an earlier attempt) are left alone.
+async function uploadReceiptPhotos(token, items) {
+  const folder = getReceiptFolder();
+  const errors = [];
+
+  for(const r of items) {
+    if(!r.b64 || r.proof) continue;
+    const base = `${r.date}_${sanitizeVendorName(r.name)}_${Number(r.cost).toFixed(2)}`;
 
     // Decode base64 to binary
-    const binary   = atob(r.b64);
-    const bytes    = new Uint8Array(binary.length);
+    const binary = atob(r.b64);
+    const bytes  = new Uint8Array(binary.length);
     for(let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
 
     try {
-      const resp = await fetch(url, {
+      const filename = await freeFilename(token, folder, base, mimeToExt(r.mime || "image/jpeg"));
+      const resp = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodePath(folder)}/${encodeURIComponent(filename)}:/content`, {
         method:  "PUT",
         headers: { "Authorization": `Bearer ${token}`, "Content-Type": r.mime || "image/jpeg" },
         body:    bytes
@@ -908,82 +980,226 @@ async function uploadReceiptPhotos(token, writtenBatch) {
         const err = await resp.json().catch(() => ({}));
         throw new Error(err?.error?.message || `HTTP ${resp.status}`);
       }
-      results.ok++;
+      const saved = await resp.json().catch(() => ({}));
+      r.proof = saved.name || filename;
     } catch(e) {
-      results.fail++;
-      results.errors.push(`${filename}: ${e.message}`);
+      errors.push(`${r.name}: ${e.message}`);
     }
   }
-  return results;
+  return errors;
+}
+
+function escHtml(t) {
+  return String(t).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+}
+
+function encodePath(p) {
+  return p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+}
+
+// Header names are compared ignoring case and extra spaces/line breaks
+function normHeader(h) { return String(h).replace(/\s+/g, " ").trim().toLowerCase(); }
+
+// Turns a 404 into a message that says WHAT is missing
+async function explainNotFound(token, filePath) {
+  const r = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodePath(filePath)}`, {
+    headers: { "Authorization": `Bearer ${token}` }
+  });
+  if(r.status === 404) return `Workbook not found in OneDrive: "${filePath}". Check Folder path and Filename (including .xlsm) in OneDrive Settings. Nothing was written.`;
+  if(r.ok) return `Found "${filePath}", but it has no table named tblLedger. Check that Filename points to the live workbook. Nothing was written.`;
+  return `OneDrive could not open "${filePath}" (HTTP ${r.status}). Nothing was written.`;
+}
+
+// Reads the whole ledger table: header row plus existing rows
+async function getLedger(token, filePath) {
+  const r = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodePath(filePath)}:/workbook/tables/tblLedger/range`, {
+    headers: { "Authorization": `Bearer ${token}` }
+  });
+  if(r.status === 404) throw new Error(await explainNotFound(token, filePath));
+  if(!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err?.error?.message || `HTTP ${r.status}`);
+  }
+  const values = (await r.json()).values;
+  return { headers: values[0], rows: values.slice(1) };
+}
+
+// Ledger dates arrive as Excel serial numbers, or as text if Excel kept them as text
+function ledgerDateToISO(v) {
+  if(typeof v === "number" && v > 0) return new Date(Math.round((Math.floor(v) - 25569) * 86400000)).toISOString().slice(0, 10);
+  const t = String(v).trim();
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if(m) return `${m[1]}-${m[2].padStart(2,"0")}-${m[3].padStart(2,"0")}`;
+  m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);  // mm/dd/yyyy
+  if(m) return `${m[3]}-${m[1].padStart(2,"0")}-${m[2].padStart(2,"0")}`;
+  return "";
+}
+
+// The ledger uses both "L" and "HNL" for Lempira
+function normCurrency(c) {
+  const t = String(c).trim().toUpperCase();
+  return t === "L" || t === "HNL" ? "HNL" : t;
+}
+
+// Finds receipts that match a ledger row, or an earlier receipt in this batch,
+// on Date + Amount + Currency. Vendor is only shown, since it can be read differently.
+function findDuplicates(items, ledger) {
+  const col = h => ledger.headers.map(normHeader).indexOf(normHeader(h));
+  const cN = col("Name"), cD = col("Date"), cA = col("Cost"), cC = col("USD/HNL"), cS = col("Source"), cP = col(PROOF_HEADER);
+  const existing = ledger.rows
+    .filter(x => x[cA] !== "" && x[cA] !== null)
+    .map(x => ({ date: ledgerDateToISO(x[cD]), cost: Number(x[cA]), cur: normCurrency(x[cC]),
+                 name: x[cN], source: x[cS], hasProof: cP >= 0 && String(x[cP]).trim() !== "" }));
+  const same = (a, b) => a.date === b.date && Math.abs(Math.abs(a.cost) - Math.abs(b.cost)) < 0.01 && normCurrency(a.cur) === normCurrency(b.cur);
+
+  const found = [];
+  items.forEach((r, i) => {
+    const matches = existing.filter(x => same(x, r));
+    if(matches.length) {
+      // Prefer a matching row that still needs proof
+      const m = matches.find(x => !x.hasProof) || matches[0];
+      found.push({ item: r, where: `ledger: ${m.name} (${m.source || "no source"})`, ledgerName: m.name, needsProof: !m.hasProof });
+    } else if(items.slice(0, i).some(x => same(x, r))) {
+      found.push({ item: r, where: "another receipt in this batch", needsProof: false });
+    }
+  });
+  return found;
+}
+
+// Shows the matches above the items; resolves to "skip", "all" or "cancel"
+function askAboutDuplicates(dups) {
+  return new Promise(resolve => {
+    const box = document.getElementById("writeStatus");
+    box.innerHTML = `<div class="dup-panel">
+      <strong>${dups.length} possible duplicate${dups.length > 1 ? "s" : ""}</strong> (same date, amount and currency). Nothing has been written yet.
+      <ul>${dups.map(d => `<li>${escHtml(d.item.name)}, ${escHtml(d.item.date)}, ${normCurrency(d.item.cur)} ${d.item.cost.toFixed(2)}<br>matches ${escHtml(d.where)}</li>`).join("")}</ul>
+      <div class="dup-actions">
+        <button data-choice="skip" class="btn-primary">Skip duplicates</button>
+        <button data-choice="all">Write anyway</button>
+        <button data-choice="cancel">Cancel</button>
+      </div></div>`;
+    box.querySelectorAll("button").forEach(b => b.addEventListener("click", () => resolve(b.dataset.choice)));
+    box.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+function showWriteStatus(type, html) {
+  const el = document.getElementById("writeStatus");
+  const spin = type === "loading" ? '<div class="spinner"></div>' : "";
+  el.innerHTML = `<div class="status-msg ${type}">${spin}<span>${html}</span></div>`;
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// Locks the batch while a write is in progress, so rows can't change underneath it
+function lockBatch(on) {
+  const area = document.getElementById("batchArea");
+  area.style.pointerEvents = on ? "none" : "";
+  area.style.opacity       = on ? "0.6" : "";
+  ["writeBtn", "clearBtn"].forEach(id => { document.getElementById(id).disabled = on; });
+  document.getElementById("writeBtn").textContent = on ? "Writing…" : "Write to OneDrive";
+  fileInput.disabled = on;
+}
+
+// One value per ledger column. Any column not listed here (Ex Rate, USD, Month,
+// Dup Status, future additions) gets null, which leaves formulas/blank cells alone.
+function buildLedgerRows(headers, items, importDate) {
+  const fields = {
+    "Name":        r => r.name,
+    "Category":    r => r.cat,
+    "Date":        r => r.date,
+    "Cost":        r => r.cost,
+    "USD/HNL":     r => r.cur,
+    "Source":      () => "Receipt",
+    "Import Date": () => importDate
+  };
+  const optional = { [PROOF_HEADER]: r => r.proof || null };
+  const have    = headers.map(normHeader);
+  const missing = Object.keys(fields).filter(f => !have.includes(normHeader(f)));
+  if(missing.length) {
+    throw new Error(`tblLedger is missing expected column(s): ${missing.join(", ")}. Columns found: ${headers.join(" | ")}. Nothing was written.`);
+  }
+  const byHeader = {};
+  Object.entries({ ...fields, ...optional }).forEach(([h, fn]) => { byHeader[normHeader(h)] = fn; });
+  return items.map(r => have.map(h => byHeader[h] ? byHeader[h](r) : null));
 }
 
 async function writeToOneDrive() {
   if(!batch.length) return;
   if(!msAccount) { showStatus("Sign in to Microsoft first.", "warn"); return; }
 
-  const writeBtn    = document.getElementById("writeBtn");
-  const writeStatus = document.getElementById("writeStatus");
-  writeBtn.disabled = true;
-  writeBtn.textContent = "Writing…";
-  writeStatus.innerHTML = `<div class="status-msg loading"><div class="spinner"></div><span>Connecting to OneDrive…</span></div>`;
+  lockBatch(true);
+  showWriteStatus("loading", "Reading the ledger…");
+  let posted = false;
 
   try {
     const token    = await getGraphToken();
     const filePath = `${getOdFolder()}/${getOdFile()}`;
+    const ledger   = await getLedger(token, filePath);
+    buildLedgerRows(ledger.headers, [], "");  // stops here if a required column is missing
 
-    // Graph API endpoint — POST to table rows add
-    const url = `${GRAPH_BASE}/me/drive/root:/${filePath}:/workbook/tables/tblLedger/rows/add`;
-
-    // Column order must match tblLedger exactly:
-    // Name | Category | Date | Cost | USD/HNL | Ex Rate | USD | Month | Source | Import Date
-    const now = new Date();
-    const importDate = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")} ${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;
-    const values = batch.map(r => [
-      r.name, r.cat, r.date, r.cost, r.cur,
-      null, null, null,  // Ex Rate, USD, Month — null preserves sheet formulas
-      "Receipt",
-      importDate
-    ]);
-
-    writeStatus.innerHTML = `<div class="status-msg loading"><div class="spinner"></div><span>Writing ${batch.length} row${batch.length>1?"s":""} to tblLedger…</span></div>`;
-
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ values })
-    });
-
-    if(!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      throw new Error(err?.error?.message || `HTTP ${resp.status}`);
+    const hasProofCol = ledger.headers.some(h => normHeader(h) === normHeader(PROOF_HEADER));
+    if(!hasProofCol && !confirm(`The ledger has no "${PROOF_HEADER}" column, so these rows won't show their photo filename.\n\nWrite anyway?`)) {
+      showWriteStatus("warn", `Cancelled. Nothing was written. Add a column headed "${PROOF_HEADER}" at the right end of tblLedger, then try again.`);
+      return;
     }
 
-    const file = getOdFile();
-    writeStatus.innerHTML = `<div class="status-msg loading"><div class="spinner"></div><span>Uploading receipt photos to OneDrive…</span></div>`;
-
-    const photoResults = await uploadReceiptPhotos(token, batch);
-    const photoMsg = photoResults.fail === 0
-      ? `${photoResults.ok} photo${photoResults.ok !== 1 ? "s" : ""} archived`
-      : `${photoResults.ok} photo${photoResults.ok !== 1 ? "s" : ""} archived, ${photoResults.fail} failed`;
-
-    writeStatus.innerHTML = `<div class="status-msg success">✓ ${batch.length} row${batch.length>1?"s":""} written to tblLedger — ${photoMsg}</div>`;
-    if(photoResults.errors.length) {
-      writeStatus.innerHTML += `<div class="status-msg warn" style="margin-top:6px;">Photo upload errors:<br>${photoResults.errors.join("<br>")}</div>`;
-    }
-    writeBtn.textContent = "Write to OneDrive";
-    writeBtn.disabled = false;
-
-    setTimeout(() => {
-      if(confirm(`${batch.length} receipt${batch.length>1?"s":""} written successfully.\nClear the batch?`)) {
-        batch = []; renderBatch();
-        writeStatus.innerHTML = "";
+    // 1. Duplicates
+    let toWrite = [...batch], skipped = [];
+    const dups = findDuplicates(toWrite, ledger);
+    if(dups.length) {
+      const choice = await askAboutDuplicates(dups);
+      if(choice === "cancel") { showWriteStatus("warn", "Cancelled. Nothing was written."); return; }
+      if(choice === "skip") {
+        skipped = dups;
+        toWrite = toWrite.filter(r => !dups.some(d => d.item === r));
       }
-    }, 800);
+    }
+
+    // 2. Photos first, so the ledger only names files that exist
+    const forExisting = skipped.filter(d => d.needsProof);
+    showWriteStatus("loading", "Saving receipt photos to OneDrive…");
+    const errors = await uploadReceiptPhotos(token, [...toWrite, ...forExisting.map(d => d.item)]);
+    if(errors.length) {
+      throw new Error(`${errors.length} photo${errors.length > 1 ? "s" : ""} could not be saved (${errors.join("; ")}). No ledger rows were written. Tap Write to OneDrive to try again.`);
+    }
+
+    // 3. Ledger rows
+    if(toWrite.length) {
+      const now = new Date();
+      const importDate = `${todayISO()} ${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;
+      const values = buildLedgerRows(ledger.headers, toWrite, importDate);
+
+      showWriteStatus("loading", `Writing ${toWrite.length} row${toWrite.length > 1 ? "s" : ""} to tblLedger…`);
+      posted = true;
+      const resp = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodePath(filePath)}:/workbook/tables/tblLedger/rows/add`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ values })
+      });
+      if(!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err?.error?.message || `HTTP ${resp.status}`);
+      }
+    }
+
+    // 4. Report, and clear what was handled
+    const photos = toWrite.filter(r => r.proof).length;
+    let msg = `✓ ${toWrite.length} row${toWrite.length !== 1 ? "s" : ""} written to tblLedger, ${photos} photo${photos !== 1 ? "s" : ""} saved`;
+    if(skipped.length) msg += `, ${skipped.length} duplicate${skipped.length > 1 ? "s" : ""} skipped`;
+    msg += ".";
+    if(forExisting.length) {
+      msg += `<br><br>These existing ledger rows have no ${PROOF_HEADER}. The photo is saved; paste the name into the row:`
+           + forExisting.map(d => `<br>• ${escHtml(d.ledgerName)}, ${escHtml(d.item.date)}: ${escHtml(d.item.proof)}`).join("");
+    }
+    batch = [];
+    renderBatch();
+    showWriteStatus("success", msg);
 
   } catch(e) {
-    writeStatus.innerHTML = `<div class="status-msg error">Write failed: ${e.message}</div>`;
-    writeBtn.textContent = "Write to OneDrive";
-    writeBtn.disabled = false;
+    const unsure = posted ? " Before retrying, note that the duplicate check will flag any rows that did get through." : "";
+    showWriteStatus("error", `Write failed: ${escHtml(e.message)}${unsure}`);
+  } finally {
+    lockBatch(false);
   }
 }
 </script>
